@@ -10,11 +10,16 @@ pub mod data_rate {
     use std::string::ToString;
 
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-    pub struct DataRate(lora_modulation::SpreadingFactor, lora_modulation::Bandwidth);
+    pub enum DataRate {
+        /// LoRa datarate: spreading factor and bandwidth. Wire form "SF7BW125".
+        LoRa(lora_modulation::SpreadingFactor, lora_modulation::Bandwidth),
+        /// FSK bit rate in bits per second. Wire form 50000.
+        Fsk(u32),
+    }
 
     impl Default for DataRate {
         fn default() -> Self {
-            DataRate(
+            DataRate::LoRa(
                 lora_modulation::SpreadingFactor::_7,
                 lora_modulation::Bandwidth::_250KHz,
             )
@@ -26,19 +31,17 @@ pub mod data_rate {
             sf: lora_modulation::SpreadingFactor,
             bw: lora_modulation::Bandwidth,
         ) -> DataRate {
-            DataRate(sf, bw)
-        }
-        pub fn spreading_factor(&self) -> lora_modulation::SpreadingFactor {
-            self.0
-        }
-        pub fn bandwidth(&self) -> lora_modulation::Bandwidth {
-            self.1
+            DataRate::LoRa(sf, bw)
         }
     }
 
     impl FromStr for DataRate {
         type Err = ParseError;
         fn from_str(s: &str) -> Result<Self, Self::Err> {
+            // The FSK datarate is a bare bit rate on the wire.
+            if let Ok(bitrate) = s.parse::<u32>() {
+                return Ok(DataRate::Fsk(bitrate));
+            }
             let (sf, bw) = if s.len() > 8 {
                 (&s[..4], &s[4..])
             } else if s.len() > 3 {
@@ -47,7 +50,7 @@ pub mod data_rate {
                 return Err(ParseError::InvalidSpreadingFactor);
             };
 
-            Ok(DataRate(
+            Ok(DataRate::LoRa(
                 SmtcSpreadingFactor::from_str(sf)?.into(),
                 SmtcBandwidth::from_str(bw)?.into(),
             ))
@@ -56,9 +59,14 @@ pub mod data_rate {
 
     impl Display for DataRate {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let smtc_sf: SmtcSpreadingFactor = self.0.into();
-            let smtc_bw: SmtcBandwidth = self.1.into();
-            write!(f, "{smtc_sf}{smtc_bw}")
+            match self {
+                DataRate::LoRa(sf, bw) => {
+                    let smtc_sf: SmtcSpreadingFactor = (*sf).into();
+                    let smtc_bw: SmtcBandwidth = (*bw).into();
+                    write!(f, "{smtc_sf}{smtc_bw}")
+                }
+                DataRate::Fsk(bitrate) => write!(f, "{bitrate}"),
+            }
         }
     }
 
@@ -67,8 +75,10 @@ pub mod data_rate {
         where
             S: Serializer,
         {
-            let str = self.to_string();
-            serializer.serialize_str(&str)
+            match self {
+                DataRate::LoRa(..) => serializer.serialize_str(&self.to_string()),
+                DataRate::Fsk(bitrate) => serializer.serialize_u32(*bitrate),
+            }
         }
     }
 
@@ -77,8 +87,33 @@ pub mod data_rate {
         where
             D: Deserializer<'de>,
         {
-            let s = <&str>::deserialize(deserializer)?;
-            DataRate::from_str(s).map_err(de::Error::custom)
+            struct DataRateVisitor;
+
+            impl<'de> de::Visitor<'de> for DataRateVisitor {
+                type Value = DataRate;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a LoRa datarate string or an FSK bitrate")
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    DataRate::from_str(v).map_err(de::Error::custom)
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    u32::try_from(v)
+                        .map(DataRate::Fsk)
+                        .map_err(de::Error::custom)
+                }
+            }
+
+            deserializer.deserialize_any(DataRateVisitor)
         }
     }
 
@@ -239,32 +274,122 @@ pub mod data_rate {
         use lora_modulation::{Bandwidth, SpreadingFactor};
         #[test]
         fn test_to_string_sf7() {
-            let datarate = DataRate(SpreadingFactor::_7, Bandwidth::_500KHz);
+            let datarate = DataRate::LoRa(SpreadingFactor::_7, Bandwidth::_500KHz);
             assert_eq!(datarate.to_string(), "SF7BW500")
         }
 
         #[test]
         fn test_to_string_sf10() {
-            let datarate = DataRate(SpreadingFactor::_10, Bandwidth::_125KHz);
+            let datarate = DataRate::LoRa(SpreadingFactor::_10, Bandwidth::_125KHz);
             assert_eq!(datarate.to_string(), "SF10BW125")
         }
 
         #[test]
         fn test_from_str_sf10() {
             let datarate = DataRate::from_str("SF10BW125").unwrap();
-            assert_eq!(datarate, DataRate(SpreadingFactor::_10, Bandwidth::_125KHz))
+            assert_eq!(
+                datarate,
+                DataRate::LoRa(SpreadingFactor::_10, Bandwidth::_125KHz)
+            )
         }
 
         #[test]
         fn test_from_invalid_str() {
-            let datarate = DataRate::from_str("12");
+            let datarate = DataRate::from_str("SF7");
             assert!(datarate.is_err())
+        }
+
+        #[test]
+        fn test_fsk_wire_form() {
+            let datarate = DataRate::Fsk(50_000);
+            assert_eq!(datarate.to_string(), "50000");
+            let json = serde_json::to_string(&datarate).unwrap();
+            assert_eq!(json, "50000");
+            assert_eq!(serde_json::from_str::<DataRate>(&json).unwrap(), datarate);
+            assert_eq!(DataRate::from_str("50000").unwrap(), datarate);
+        }
+
+        #[test]
+        fn test_codr_wire_form() {
+            use crate::packet::push_data::{RxPkV1, CRC};
+            use crate::packet::types::Modulation;
+            use lora_modulation::CodingRate;
+
+            let rxpk = RxPkV1 {
+                chan: 0,
+                codr: None,
+                data: vec![0; 4],
+                datr: DataRate::Fsk(50_000),
+                freq: 868.8,
+                lsnr: 5.5,
+                modu: Modulation::FSK,
+                rfch: 0,
+                rssi: -96,
+                rssis: None,
+                size: 4,
+                stat: CRC::OK,
+                tmst: 0,
+                time: None,
+            };
+            let json = serde_json::to_string(&rxpk).unwrap();
+            assert!(
+                !json.contains("codr"),
+                "FSK frames carry no coding rate: {json}"
+            );
+
+            // An absent codr field parses as no coding rate.
+            let parsed: RxPkV1 = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.codr, None, "absent codr must deserialize to None");
+
+            let mut lora = rxpk.clone();
+            lora.codr = Some(CodingRate::_4_5);
+            lora.modu = Modulation::LORA;
+            lora.datr = DataRate::new(SpreadingFactor::_7, Bandwidth::_125KHz);
+            let json = serde_json::to_string(&lora).unwrap();
+            assert!(json.contains("\"codr\":\"4/5\""), "{json}");
+
+            // The legacy "OFF" marker still parses as no coding rate.
+            let off = json.replace("\"codr\":\"4/5\"", "\"codr\":\"OFF\"");
+            let parsed: RxPkV1 = serde_json::from_str(&off).unwrap();
+            assert_eq!(parsed.codr, None);
+        }
+
+        #[test]
+        fn test_fsk_txpk_missing_codr() {
+            use crate::packet::{Down, Packet};
+
+            let json = r#"{"txpk": {"imme": false, "tmst": 100, "rfch": 0, "powe": 14, "ipol": true, "datr": 50000, "freq": 868.1, "modu": "FSK", "prea": 5, "fdev": 25000, "size": 12, "data": "YAAAAAAALAA6MuF4"}}"#;
+            let mut buf: Vec<u8> = vec![0x02, 0x00, 0x00, 0x03];
+            buf.extend_from_slice(json.as_bytes());
+            buf.push(0x00);
+
+            match Packet::parse_downlink(&buf).unwrap() {
+                Down::PullResp(pkt) => {
+                    assert_eq!(
+                        pkt.data.txpk.codr, None,
+                        "absent codr must deserialize to None"
+                    );
+                    assert_eq!(pkt.data.txpk.datr, DataRate::Fsk(50_000));
+                }
+                other => panic!("unexpected down variant: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn test_lora_wire_form() {
+            let datarate = DataRate::new(SpreadingFactor::_7, Bandwidth::_125KHz);
+            let json = serde_json::to_string(&datarate).unwrap();
+            assert_eq!(json, "\"SF7BW125\"");
+            assert_eq!(serde_json::from_str::<DataRate>(&json).unwrap(), datarate);
         }
 
         #[test]
         fn test_from_str_sf7() {
             let datarate = DataRate::from_str("SF7BW500").unwrap();
-            assert_eq!(datarate, DataRate(SpreadingFactor::_7, Bandwidth::_500KHz))
+            assert_eq!(
+                datarate,
+                DataRate::LoRa(SpreadingFactor::_7, Bandwidth::_500KHz)
+            )
         }
     }
 }
@@ -273,13 +398,13 @@ pub mod data_rate {
 #[allow(clippy::upper_case_acronyms)]
 /// A local representation of the coding rate specifically for JSON serde
 enum SmtcCodingRate {
-    #[serde(rename(serialize = "4/5", deserialize = "4/5"))]
+    #[serde(rename = "4/5")]
     _4_5,
-    #[serde(rename(serialize = "4/6", deserialize = "4/6"))]
+    #[serde(rename = "4/6")]
     _4_6,
-    #[serde(rename(serialize = "4/7", deserialize = "4/7"))]
+    #[serde(rename = "4/7")]
     _4_7,
-    #[serde(rename(serialize = "4/8", deserialize = "4/8"))]
+    #[serde(rename = "4/8")]
     _4_8,
     OFF,
 }

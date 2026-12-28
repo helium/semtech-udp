@@ -33,6 +33,8 @@ data | string | Base64 encoded RF packet payload, padded
 pub struct RxPkV1 {
     pub chan: u64,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_codr",
         deserialize_with = "deserialize_codr"
     )]
@@ -81,6 +83,8 @@ pub struct RxPkV2 {
     pub aesk: usize,
     pub brd: usize,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_codr",
         deserialize_with = "deserialize_codr"
     )]
