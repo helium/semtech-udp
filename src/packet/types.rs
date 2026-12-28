@@ -337,6 +337,10 @@ pub mod data_rate {
                 "FSK frames carry no coding rate: {json}"
             );
 
+            // An absent codr field parses as no coding rate.
+            let parsed: RxPkV1 = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.codr, None, "absent codr must deserialize to None");
+
             let mut lora = rxpk.clone();
             lora.codr = Some(CodingRate::_4_5);
             lora.modu = Modulation::LORA;
@@ -348,6 +352,27 @@ pub mod data_rate {
             let off = json.replace("\"codr\":\"4/5\"", "\"codr\":\"OFF\"");
             let parsed: RxPkV1 = serde_json::from_str(&off).unwrap();
             assert_eq!(parsed.codr, None);
+        }
+
+        #[test]
+        fn test_fsk_txpk_missing_codr() {
+            use crate::packet::{Down, Packet};
+
+            let json = r#"{"txpk": {"imme": false, "tmst": 100, "rfch": 0, "powe": 14, "ipol": true, "datr": 50000, "freq": 868.1, "modu": "FSK", "prea": 5, "fdev": 25000, "size": 12, "data": "YAAAAAAALAA6MuF4"}}"#;
+            let mut buf: Vec<u8> = vec![0x02, 0x00, 0x00, 0x03];
+            buf.extend_from_slice(json.as_bytes());
+            buf.push(0x00);
+
+            match Packet::parse_downlink(&buf).unwrap() {
+                Down::PullResp(pkt) => {
+                    assert_eq!(
+                        pkt.data.txpk.codr, None,
+                        "absent codr must deserialize to None"
+                    );
+                    assert_eq!(pkt.data.txpk.datr, DataRate::Fsk(50_000));
+                }
+                other => panic!("unexpected down variant: {other:?}"),
+            }
         }
 
         #[test]

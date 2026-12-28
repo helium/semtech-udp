@@ -99,6 +99,7 @@ pub struct TxPk {
     pub modu: Modulation, // Modulation identifier "LORA" or "FSK"
     pub datr: DataRate,   // LoRa datarate identifier (eg. SF12BW500)
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_codr",
         deserialize_with = "deserialize_codr"
